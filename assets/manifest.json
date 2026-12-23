@@ -5,8 +5,8 @@
   "files": [
     {
       "path": "dash_wasm.wasm",
-      "bytes": 668795,
-      "sha256": "a0cf22f6aec89f1987f141e5662f277a0c3ab17696c525b7eeb99e0607275e8b"
+      "bytes": 668349,
+      "sha256": "f781f8db5307908b18ba3f0006ebef57197a9c0e706825d7bd893e6f7d2b7a80"
     },
     {
       "path": "dash-client.mjs",
