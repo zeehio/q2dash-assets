@@ -1,0 +1,10 @@
+[package]
+name = "q2dash-assets"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Embedded browser runtime assets for q2dash standalone interactive dashboards"
+repository = "https://github.com/zeehio/q2dash-assets"
+include = ["src/**/*", "assets/**/*", "README.md", "LICENSE"]
+
+[dependencies]

@@ -1,0 +1,62 @@
+{
+  "format": 1,
+  "bundle": "q2dash-browser-assets",
+  "ggsql_wasm_version": "0.6.0",
+  "files": [
+    {
+      "path": "dash_wasm.wasm",
+      "bytes": 668795,
+      "sha256": "a0cf22f6aec89f1987f141e5662f277a0c3ab17696c525b7eeb99e0607275e8b"
+    },
+    {
+      "path": "dash-client.mjs",
+      "bytes": 31035,
+      "sha256": "3a2492cbb901e5c6763528a567c39558fc39d0aed4e3bd8f124df2239a13d49e"
+    },
+    {
+      "path": "ggsql-wasm/fonts/OFL-Roboto.txt",
+      "bytes": 4394,
+      "sha256": "061402327a96aadb0bfb694a960ed289ecd38d383e396243831ab81feb109c41"
+    },
+    {
+      "path": "ggsql-wasm/fonts/roboto-bold.ttf",
+      "bytes": 124856,
+      "sha256": "985e01f2314f8ead815ab4863db1a85e012d2917438644c41e8be328742a2d69"
+    },
+    {
+      "path": "ggsql-wasm/fonts/roboto-bolditalic.ttf",
+      "bytes": 129184,
+      "sha256": "9ea76488b8450059630e926c70749a34d1c3ba17f9fcd257ebf9647db1520753"
+    },
+    {
+      "path": "ggsql-wasm/fonts/roboto-italic.ttf",
+      "bytes": 128544,
+      "sha256": "8dfad5487d12df846cd693c47dfbce87f4e33a221d831f2561665decac9716fa"
+    },
+    {
+      "path": "ggsql-wasm/fonts/roboto-regular.ttf",
+      "bytes": 124296,
+      "sha256": "e2c8ae73409fb8f0aa10759e09e260f67b86762fa3d4eba540e9308443a4c96a"
+    },
+    {
+      "path": "ggsql-wasm/ggsql_wasm_bg.wasm",
+      "bytes": 7981962,
+      "sha256": "73198ae8b0f03cd489e71997b2305810f6ba798645792fa8df9a7d69eb108fa6"
+    },
+    {
+      "path": "ggsql-wasm/ggsql_wasm.js",
+      "bytes": 44801,
+      "sha256": "5047a498f70fe442598e6fb5125068e4557b51171cd1175066808c790a082fe3"
+    },
+    {
+      "path": "ggsql-wasm/ggsql.js",
+      "bytes": 112545,
+      "sha256": "99e5629e57bb5c476b226fb50448ee48de0b8433dae118423c34f236730eee39"
+    },
+    {
+      "path": "ggsql-wasm/LICENSE",
+      "bytes": 1061,
+      "sha256": "47c6b3f942df4ea12615006196770da0431b8a5429ed72288dd4c4f4153e8388"
+    }
+  ]
+}
