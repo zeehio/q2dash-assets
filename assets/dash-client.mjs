@@ -48,6 +48,22 @@ function queryAllRows(ctx, sql, pageSize = 100) {
   return { columns, rows };
 }
 
+function parseNumberFormatSpec(format) {
+  if (typeof format !== "string") return null;
+  const spec = format.trim();
+  if (!spec) return null;
+  const match = /^([^0-9.,#+%]*)(\+)?(0)?(,)?(?:\.(\d+))?([fd%])$/.exec(spec);
+  if (!match) return null;
+  const precision = match[5] !== undefined ? Number(match[5]) : null;
+  if (precision !== null && precision > 6) return null;
+  return {
+    prefix: match[1],
+    grouping: Boolean(match[4]),
+    precision,
+    kind: match[6],
+  };
+}
+
 export function formatMetric(raw, format) {
   const text = raw == null ? "" : String(raw).trim();
   if (text === "" || text.toLowerCase() === "null") return "—";
@@ -70,8 +86,16 @@ export function formatMetric(raw, format) {
       return `${value < 0 ? "-" : ""}${withCommas(Math.abs(value), 0)}`;
     case "percent":
       return `${(value * 100).toFixed(1)}%`;
-    default:
-      return text;
+    default: {
+      const spec = parseNumberFormatSpec(format);
+      if (!spec) return text;
+      const digits = spec.precision ?? (spec.kind === "f" ? 2 : spec.kind === "%" ? 1 : 0);
+      const scaled = spec.kind === "%" ? value * 100 : value;
+      const abs = Math.abs(scaled);
+      const number = spec.grouping ? withCommas(abs, digits) : abs.toFixed(digits);
+      const negative = scaled < 0 && /[1-9]/.test(number);
+      return `${negative ? "-" : ""}${spec.prefix}${number}${spec.kind === "%" ? "%" : ""}`;
+    }
   }
 }
 
@@ -111,8 +135,16 @@ export class ClientDashboard {
     }
   }
 
-  setParam(name, value) {
-    this.call({ op: "set_param", name, value });
+  setParam(name, value, mode = "replace") {
+    this.call({ op: "set_param", name, value, mode });
+  }
+
+  resetParams() {
+    this.call({ op: "reset_params" });
+  }
+
+  applyAction(action) {
+    this.call({ op: "action", action });
   }
 
   setSelection(name, columns, rows) {
@@ -197,10 +229,42 @@ export class ClientDashboard {
     }
   }
 
-  renderMetric(metricName, format = undefined) {
+  renderMetricRaw(metricName) {
     const result = JSON.parse(this.ctx.execute_sql(this.sqlForMetric(metricName)));
-    const raw = result.rows?.[0]?.[0] ?? "";
-    return formatMetric(raw, format);
+    return result.rows?.[0]?.[0] ?? null;
+  }
+
+  /** Rows behind an `.image` component's `areas_model` query. */
+  imageAreas(componentId) {
+    const response = this.call({
+      op: "image_areas",
+      component_id: componentId,
+      cache_tables: this.cacheTables,
+    });
+    if (!response.sql) return { columns: [], rows: [] };
+    return queryAllRows(this.ctx, response.sql);
+  }
+
+  /** SQL plan + result sets for an `.pivot` component. */
+  pivotMatrix(componentId) {
+    const plan = this.call({
+      op: "pivot_query",
+      component_id: componentId,
+      cache_tables: this.cacheTables,
+    });
+    const cell = queryAllRows(this.ctx, plan.cell_sql);
+    const rowTotals = plan.row_total_sql ? queryAllRows(this.ctx, plan.row_total_sql) : null;
+    const colTotals = plan.col_total_sql ? queryAllRows(this.ctx, plan.col_total_sql) : null;
+    const grandTotal = plan.grand_total_sql ? queryAllRows(this.ctx, plan.grand_total_sql) : null;
+    const subtotals = (plan.subtotal_sql || []).map((entry) => ({
+      prefix: entry.prefix,
+      result: queryAllRows(this.ctx, entry.sql),
+    }));
+    return { plan, cell, rowTotals, colTotals, grandTotal, subtotals };
+  }
+
+  renderMetric(metricName, format = undefined) {
+    return formatMetric(this.renderMetricRaw(metricName), format);
   }
 }
 
@@ -287,6 +351,332 @@ function renderChips(doc, state, onClear) {
     chip.appendChild(remove);
     host.appendChild(chip);
   }
+}
+
+function tuplesFromValues(valuesMap, dims) {
+  if (!valuesMap || !Array.isArray(dims) || dims.length === 0) return null;
+  const lists = [];
+  for (const dim of dims) {
+    if (!Object.prototype.hasOwnProperty.call(valuesMap, dim)) return null;
+    const raw = valuesMap[dim];
+    const items = Array.isArray(raw) ? raw.slice() : [raw];
+    if (items.length === 0 || items.some((item) => item === null || item === undefined)) return null;
+    lists.push(items);
+  }
+  let rows = [[]];
+  for (const items of lists) {
+    const next = [];
+    for (const row of rows) {
+      for (const item of items) next.push(row.concat([item]));
+    }
+    rows = next;
+  }
+  return rows;
+}
+
+function parseJsonAttr(element, name, fallback) {
+  try {
+    const raw = element.dataset ? element.dataset[name] : element.getAttribute(`data-${name}`);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function thresholdColor(name) {
+  switch (name) {
+    case "ok":
+      return "#15803d";
+    case "warning":
+      return "#b45309";
+    case "danger":
+      return "#b42318";
+    case "accent":
+      return "#2563eb";
+    default:
+      return "#64748b";
+  }
+}
+
+function openAllowedUrl(url, win) {
+  if (typeof url !== "string") return;
+  const match = /^(https?:\/\/|mailto:)/i.exec(url.trim());
+  if (!match) return;
+  (win || window).open(url, "_blank", "noopener,noreferrer");
+}
+
+function activateDashTab(tabId, doc) {
+  if (!tabId) return;
+  const win = doc.defaultView || window;
+  if (typeof win.dashActivateTab === "function") {
+    win.dashActivateTab(tabId);
+    return;
+  }
+  const button = doc.querySelector(`[data-dash-tab-target="${String(tabId).replace(/"/g, '\\"')}"]`);
+  if (button && typeof button.click === "function") button.click();
+}
+
+function escapeHtml(value) {
+  return String(value == null ? "" : value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function pivotMissingText(agg, format) {
+  return agg === "sum" || agg === "count" ? formatMetric("0", format) : "—";
+}
+
+function pivotValueText(value) {
+  return value == null ? "" : String(value);
+}
+
+function pivotFormatValue(def, value) {
+  if (value === null || value === undefined) return pivotMissingText(def.agg, def.format);
+  if (def.agg === "concat") {
+    let text = pivotValueText(value);
+    if ([...text].length > 200) text = [...text].slice(0, 199).join("") + "…";
+    return text;
+  }
+  return formatMetric(value, def.format);
+}
+
+function pivotValuesHtml(values, defs) {
+  return defs
+    .map((def, index) => {
+      const value = values && index < values.length ? values[index] : null;
+      return `<span class="dash-pivot-value">${escapeHtml(pivotFormatValue(def, value))}</span>`;
+    })
+    .join(" · ");
+}
+
+function pivotColumnIndex(result, column) {
+  return result && Array.isArray(result.columns) ? result.columns.indexOf(column) : -1;
+}
+
+function pivotJsonCell(result, column, rowIndex) {
+  const index = pivotColumnIndex(result, column);
+  if (index < 0 || !result.rows[rowIndex]) return null;
+  const raw = result.rows[rowIndex][index];
+  if (raw === null || raw === undefined) return null;
+  const text = String(raw);
+  if (text === "" || text === "NULL" || text === "null") return null;
+  const number = Number(text);
+  if (text.trim() !== "" && Number.isFinite(number)) return number;
+  return text;
+}
+
+function pivotSelectionDef(selections, componentId, gesture, available) {
+  for (const [name, def] of Object.entries(selections || {})) {
+    if (!def || def.from !== componentId || def.on !== gesture) continue;
+    const dims = Array.isArray(def.dimensions) ? def.dimensions : [];
+    if (dims.length === 0) continue;
+    if (dims.every((dim) => available.includes(dim))) return { name, dims };
+  }
+  return null;
+}
+
+function pivotSelectionValues(dims, rowDims, rowValues, colDim, colValue) {
+  const map = {};
+  for (const dim of dims) {
+    const rowIndex = rowDims.indexOf(dim);
+    if (rowIndex >= 0) {
+      const value = rowValues ? rowValues[rowIndex] : null;
+      if (value === null || value === undefined) return null;
+      map[dim] = value;
+    } else if (dim === colDim) {
+      if (colValue === null || colValue === undefined) return null;
+      map[dim] = colValue;
+    } else {
+      return null;
+    }
+  }
+  return JSON.stringify(map);
+}
+
+function pivotSelectionButton(selection, valuesJson, inner) {
+  if (!selection || !valuesJson) return inner;
+  return `<button type="button" class="dash-pivot-click" data-selection="${escapeHtml(selection.name)}" data-values="${escapeHtml(valuesJson)}" aria-pressed="false">${inner}</button>`;
+}
+
+function buildPivotModel(plan, data) {
+  const rowDims = plan.rows || [];
+  const valueDefs = plan.values || [];
+  const columns = data.cell.columns || [];
+  const colKeys = [];
+  const colJson = new Map();
+  const rowKeys = [];
+  const rowJson = new Map();
+  const cells = new Map();
+  const rawRows = data.cell.rows || [];
+  for (let r = 0; r < rawRows.length; r += 1) {
+    const rowValues = rowDims.map((_, index) => pivotJsonCell(data.cell, `r${index}`, r));
+    const rowKey = rowValues.map(pivotValueText);
+    const rowKeyText = JSON.stringify(rowKey);
+    const colValue = pivotJsonCell(data.cell, "c0", r);
+    const colKey = pivotValueText(colValue);
+    const values = valueDefs.map((_, index) => pivotJsonCell(data.cell, `v${index}`, r));
+    if (!colKeys.includes(colKey)) {
+      colKeys.push(colKey);
+      colJson.set(colKey, colValue);
+    }
+    if (!rowKeys.some((key) => JSON.stringify(key) === rowKeyText)) {
+      rowKeys.push(rowKey);
+      rowJson.set(rowKeyText, rowValues);
+    }
+    cells.set(JSON.stringify([rowKey, colKey]), values);
+  }
+  colKeys.sort();
+  rowKeys.sort((a, b) => {
+    const left = JSON.stringify(a);
+    const right = JSON.stringify(b);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  const readGrouped = (result, rowCount, withCol) => {
+    const byRows = new Map();
+    const byCols = new Map();
+    if (!result) return { byRows, byCols };
+    for (let r = 0; r < (result.rows || []).length; r += 1) {
+      const values = valueDefs.map((_, index) => pivotJsonCell(result, `v${index}`, r));
+      if (withCol) {
+        const colKey = pivotValueText(pivotJsonCell(result, "c0", r));
+        byCols.set(colKey, values);
+      } else {
+        const key = [];
+        for (let index = 0; index < rowCount; index += 1) {
+          key.push(pivotValueText(pivotJsonCell(result, `r${index}`, r)));
+        }
+        byRows.set(JSON.stringify(key), values);
+      }
+    }
+    return { byRows, byCols };
+  };
+  const rowTotals = data.rowTotals ? readGrouped(data.rowTotals, rowDims.length, false).byRows : new Map();
+  const colTotals = data.colTotals ? readGrouped(data.colTotals, 0, true).byCols : new Map();
+  let grandTotal = [];
+  if (data.grandTotal && (data.grandTotal.rows || []).length > 0) {
+    grandTotal = valueDefs.map((_, index) => pivotJsonCell(data.grandTotal, `v${index}`, 0));
+  }
+  const subtotals = new Map();
+  for (const entry of data.subtotals || []) {
+    subtotals.set(entry.prefix, readGrouped(entry.result, entry.prefix, false).byRows);
+  }
+  return { colKeys, colJson, rowKeys, rowJson, cells, rowTotals, colTotals, grandTotal, subtotals };
+}
+
+function renderPivotTable(plan, model, selections) {
+  const rowDims = plan.rows || [];
+  const colDim = plan.columns || "";
+  const valueDefs = plan.values || [];
+  const showRows = plan.totals === "rows" || plan.totals === "both";
+  const showCols = plan.totals === "columns" || plan.totals === "both";
+  const showGrand = plan.totals === "both";
+  const emptyValues = valueDefs.map(() => null);
+  const cellAvailable = rowDims.concat([colDim]);
+  const bodySelection = pivotSelectionDef(selections, plan.id, "click", cellAvailable);
+  const rowSelection = pivotSelectionDef(selections, plan.id, "row_click", rowDims);
+  const colSelection = pivotSelectionDef(selections, plan.id, "column_click", [colDim]);
+
+  const columnHeader = model.colKeys
+    .map((key) => {
+      const inner = key === "" ? "—" : escapeHtml(key);
+      const colValue = model.colJson.has(key) ? model.colJson.get(key) : null;
+      const values = colSelection
+        ? pivotSelectionValues(colSelection.dims, [], [], colDim, colValue)
+        : null;
+      return `<th scope="col">${pivotSelectionButton(colSelection, values, inner)}</th>`;
+    })
+    .join("");
+  const headerCells = rowDims
+    .map((dim) => `<th scope="col" data-row-dim="${escapeHtml(dim)}">${escapeHtml(dim)}</th>`)
+    .join("");
+
+  let body = "";
+  model.rowKeys.forEach((rowKey, rowIndex) => {
+    const rowKeyText = JSON.stringify(rowKey);
+    const rowValues = model.rowJson.get(rowKeyText) || [];
+    body += "<tr>";
+    rowKey.forEach((value, dimIndex) => {
+      const inner = value === "" ? "—" : escapeHtml(value);
+      const values = rowSelection
+        ? pivotSelectionValues(rowSelection.dims, rowDims, rowValues, colDim, null)
+        : null;
+      body += `<th scope="row" data-row-dim="${escapeHtml(rowDims[dimIndex])}">${pivotSelectionButton(rowSelection, values, inner)}</th>`;
+    });
+    for (const colKey of model.colKeys) {
+      const cellKey = JSON.stringify([rowKey, colKey]);
+      const entries = model.cells.has(cellKey) ? model.cells.get(cellKey) : null;
+      const values = entries || emptyValues;
+      const colValue = model.colJson.has(colKey) ? model.colJson.get(colKey) : null;
+      let selectionValues = null;
+      if (entries && bodySelection) {
+        const combined = pivotSelectionValues(bodySelection.dims, rowDims, rowValues, colDim, colValue);
+        if (combined && values.every((value) => value !== null && value !== undefined)) {
+          selectionValues = combined;
+        }
+      }
+      const inner = pivotValuesHtml(values, valueDefs);
+      const content = pivotSelectionButton(bodySelection, selectionValues, inner);
+      const missingClass = entries ? "" : " dash-pivot-missing-cell";
+      body += `<td class="dash-pivot-cell${missingClass}">${content}</td>`;
+    }
+    if (showRows) {
+      const values = model.rowTotals.has(rowKeyText) ? model.rowTotals.get(rowKeyText) : emptyValues;
+      body += `<td class="dash-pivot-total">${pivotValuesHtml(values, valueDefs)}</td>`;
+    }
+    body += "</tr>";
+    if (plan.subtotals && rowDims.length >= 2) {
+      const next = model.rowKeys[rowIndex + 1] || null;
+      for (let k = rowDims.length - 1; k >= 1; k -= 1) {
+        const boundary = !next || rowKey.slice(0, k).some((part, index) => part !== next[index]);
+        if (!boundary) continue;
+        const prefixKey = rowKey.slice(0, k);
+        const table = model.subtotals.get(k);
+        const mapKey = JSON.stringify(prefixKey);
+        const values = table && table.has(mapKey) ? table.get(mapKey) : emptyValues;
+        const label = `${prefixKey.map((part) => (part === "" ? "—" : part)).join(" / ")} subtotal`;
+        body += '<tr class="dash-pivot-subtotal">';
+        body += `<th scope="rowgroup" colspan="${k}">${escapeHtml(label)}</th>`;
+        for (let index = k; index < rowDims.length; index += 1) body += "<th></th>";
+        for (let index = 0; index < model.colKeys.length; index += 1) {
+          body += `<td class="dash-pivot-total">${pivotValuesHtml(values, valueDefs)}</td>`;
+        }
+        if (showRows) {
+          body += `<td class="dash-pivot-total">${pivotValuesHtml(values, valueDefs)}</td>`;
+        }
+        body += "</tr>";
+      }
+    }
+  });
+  if (model.rowKeys.length === 0) {
+    const colspan = rowDims.length + Math.max(1, model.colKeys.length) + (showRows ? 1 : 0);
+    body += `<tr><td colspan="${colspan}" class="dash-pivot-missing">No data</td></tr>`;
+  }
+  if (showCols) {
+    body += '<tr class="dash-pivot-total-row">';
+    body += '<th scope="row">Total</th>';
+    for (let index = 1; index < rowDims.length; index += 1) body += "<th></th>";
+    for (const colKey of model.colKeys) {
+      const values = model.colTotals.has(colKey) ? model.colTotals.get(colKey) : emptyValues;
+      body += `<td class="dash-pivot-total">${pivotValuesHtml(values, valueDefs)}</td>`;
+    }
+    if (showGrand) {
+      const values = model.grandTotal.length ? model.grandTotal : emptyValues;
+      body += `<td class="dash-pivot-total">${pivotValuesHtml(values, valueDefs)}</td>`;
+    }
+    body += "</tr>";
+  }
+  return `<table class="dash-pivot-table"><thead><tr>${headerCells}${columnHeader}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function renderPivotElement(element, matrix, selections) {
+  const plan = matrix.plan;
+  const model = buildPivotModel(plan, matrix);
+  element.innerHTML =
+    `<div class="dash-pivot-title">${escapeHtml(plan.title || "Pivot")}</div>` +
+    renderPivotTable(plan, model, selections);
 }
 
 function selectionPayload(def, data, rowIndices) {
@@ -387,6 +777,7 @@ export function bindDashboardDom(client, doc = document, options = {}) {
   const selections = readJsonScript(doc, "dash-selections");
   const embeddedPlotData = readJsonScript(doc, "dash-plot-data");
   const embeddedState = readJsonScript(doc, "dash-state", { params: {}, selections: {} });
+  const embeddedDashboard = readJsonScript(doc, "dash-dashboard", {});
   const plotDataById = new Map(Object.entries(embeddedPlotData || {}));
   let suppressClickUntil = 0;
 
@@ -430,6 +821,37 @@ export function bindDashboardDom(client, doc = document, options = {}) {
         const matched = row && active.some((value) => rowMatchesState(value, row, data.columns));
         mark.classList.add(matched ? "dash-selected" : "dash-dimmed");
       }
+    }
+    // Funnel stages, pivot cells/headers and image areas carry
+    // data-selection/data-values and highlight/dim like plot marks.
+    for (const element of doc.querySelectorAll(
+      '[data-selection][data-values]:not([data-dash-mark])',
+    )) {
+      const name = element.dataset.selection;
+      const def = (selections || {})[name];
+      if (!def) continue;
+      element.classList.remove("dash-selected", "dash-dimmed");
+      element.setAttribute("aria-pressed", "false");
+      if (def.self !== "highlight" && def.self !== "filter") continue;
+      const active = state?.selections?.[name];
+      if (!active || active.kind === "none") continue;
+      const values = parseJsonAttr(element, "values", {});
+      const dims = Array.isArray(def.dimensions) && def.dimensions.length
+        ? def.dimensions
+        : Object.keys(values);
+      const combos = tuplesFromValues(values, dims) || [];
+      const selected =
+        active.kind === "tuples" &&
+        combos.some((combo) =>
+          (active.rows || []).some(
+            (row) =>
+              Array.isArray(row) &&
+              row.length === combo.length &&
+              row.every((value, index) => valueText(value) === valueText(combo[index])),
+          ),
+        );
+      element.classList.add(selected ? "dash-selected" : "dash-dimmed");
+      element.setAttribute("aria-pressed", selected ? "true" : "false");
     }
   }
 
@@ -478,13 +900,205 @@ export function bindDashboardDom(client, doc = document, options = {}) {
     applyHighlight(state);
   }
 
-  async function commitParam(name, value) {
+  async function commitParam(name, value, mode = "replace") {
     if (typeof options.onParam === "function") {
-      const handled = await options.onParam(name, value);
+      const handled = await options.onParam(name, value, mode);
       if (handled) return;
     }
-    client.setParam(name, value);
+    client.setParam(name, value, mode);
     rerender();
+  }
+
+  async function dispatchAction(action) {
+    if (!action || typeof action !== "object") return;
+    const type = action.type;
+    if (type === "switch_tab") {
+      activateDashTab(action.tab, doc);
+      return;
+    }
+    if (type === "open_url") {
+      openAllowedUrl(action.url, doc.defaultView || null);
+      return;
+    }
+    if (typeof options.onAction === "function") {
+      const handled = await options.onAction(action);
+      if (handled) return;
+    }
+    if (typeof client.applyAction === "function") {
+      try {
+        client.applyAction(action);
+        rerender();
+        return;
+      } catch (error) {
+        console.error("action failed", error);
+        return;
+      }
+    }
+    if (type === "reset_selections") {
+      client.clearSelections();
+      rerender();
+    } else if (type === "reset_params") {
+      if (typeof client.resetParams === "function") {
+        client.resetParams();
+        rerender();
+      }
+    } else if (type === "set_param") {
+      await commitParam(action.name, action.value, action.mode || "replace");
+    }
+  }
+
+  function refreshGauges() {
+    if (typeof client.renderMetricRaw !== "function") return;
+    for (const element of doc.querySelectorAll('[data-kind="gauge"]')) {
+      const metric = element.dataset.metric;
+      if (!metric) continue;
+      let raw;
+      try {
+        raw = client.renderMetricRaw(metric);
+      } catch {
+        continue;
+      }
+      element.dataset.value = raw == null ? "" : String(raw);
+      const value = toNumber(raw);
+      const min = Number(element.dataset.min ?? 0);
+      const max = Number(element.dataset.max ?? 100);
+      const span = max > min ? max - min : 1;
+      const ratio = value == null ? 0 : Math.min(1, Math.max(0, (value - min) / span));
+      const formatted = formatMetric(raw, element.dataset.format || undefined);
+      const thresholds = parseJsonAttr(element, "thresholds", []);
+      let color = "#2563eb";
+      for (const item of thresholds) {
+        if (value != null && value <= Number(item.to)) {
+          color = thresholdColor(item.color);
+          break;
+        }
+      }
+      const valueElement = element.querySelector("[data-gauge-value]");
+      if (valueElement) valueElement.textContent = formatted;
+      const arc = element.querySelector("[data-gauge-arc]");
+      if (arc) {
+        const radius = Number(arc.getAttribute("r") || 70);
+        const circumference = 2 * Math.PI * radius;
+        arc.setAttribute("stroke-dasharray", `${(circumference * ratio).toFixed(2)} ${circumference.toFixed(2)}`);
+        arc.setAttribute("stroke", color);
+      }
+      const title = element.dataset.title || metric;
+      element.setAttribute("aria-label", `${title}: ${formatted}`);
+    }
+  }
+
+  function refreshFunnels() {
+    if (typeof client.renderMetricRaw !== "function") return;
+    for (const funnel of doc.querySelectorAll('[data-kind="funnel"]')) {
+      let first = null;
+      let previous = null;
+      for (const stage of funnel.querySelectorAll("[data-kind='funnel-stage'][data-metric]")) {
+        let raw;
+        try {
+          raw = client.renderMetricRaw(stage.dataset.metric);
+        } catch {
+          continue;
+        }
+        const value = Math.max(0, toNumber(raw) ?? 0);
+        if (first === null) first = value;
+        const formatted = formatMetric(raw, stage.dataset.format || undefined);
+        const pctFirst = (value / Math.max(first, 1e-9)) * 100;
+        const conversion = previous === null ? null : previous > 0 ? (value / previous) * 100 : 0;
+        const bar = stage.querySelector("[data-funnel-bar]");
+        if (bar) bar.style.width = `${Math.min(100, Math.max(0, pctFirst)).toFixed(1)}%`;
+        const valueElement = stage.querySelector("[data-funnel-value]");
+        if (valueElement) {
+          valueElement.textContent = `${formatted} · ${pctFirst.toFixed(1)}%${
+            conversion === null ? "" : ` · ${conversion.toFixed(1)}% prev`
+          }`;
+        }
+        previous = value;
+      }
+    }
+  }
+
+  function refreshImageAreas() {
+    if (typeof client.imageAreas !== "function") return;
+    for (const figure of doc.querySelectorAll('[data-kind="image"][data-areas-model]')) {
+      const componentId = figure.dataset.component;
+      const container = figure.querySelector(".dash-image-areas");
+      if (!componentId || !container) continue;
+      let result;
+      try {
+        result = client.imageAreas(componentId);
+      } catch (error) {
+        console.error("image areas failed", error);
+        continue;
+      }
+      if (!result || !Array.isArray(result.rows)) continue;
+      const columns = result.columns || [];
+      const colIndex = (name) => columns.indexOf(name);
+      const shape = figure.dataset.areaShape || "rect";
+      const selectionName = figure.dataset.selection || "";
+      const def = selections[selectionName];
+      const dims = def && Array.isArray(def.dimensions) ? def.dimensions : [];
+      container.textContent = "";
+      for (const row of result.rows.slice(0, 500)) {
+        const num = (name) => {
+          const index = colIndex(name);
+          const value = index >= 0 ? toNumber(row[index]) : null;
+          return value == null ? 0 : value;
+        };
+        let style;
+        if (shape === "circle") {
+          const cx = num("cx");
+          const cy = num("cy");
+          const r = num("r");
+          style = `left:${(cx - r).toFixed(2)}%;top:${(cy - r).toFixed(2)}%;width:${(2 * r).toFixed(2)}%;height:${(2 * r).toFixed(2)}%;border-radius:50%;`;
+        } else {
+          style = `left:${num("x").toFixed(2)}%;top:${num("y").toFixed(2)}%;width:${num("w").toFixed(2)}%;height:${num("h").toFixed(2)}%;`;
+        }
+        const labelIndex = colIndex("label");
+        const label = labelIndex >= 0 && row[labelIndex] != null ? String(row[labelIndex]) : "Area";
+        const values = {};
+        let valid = true;
+        for (const dim of dims) {
+          const index = colIndex(dim);
+          const value = index >= 0 ? row[index] : null;
+          if (value == null || value === "") {
+            valid = false;
+            break;
+          }
+          values[dim] = value;
+        }
+        if (!valid) continue;
+        const button = doc.createElement("button");
+        button.type = "button";
+        button.className = "dash-image-area";
+        button.dataset.kind = "image-area";
+        button.dataset.areaShape = shape;
+        button.style.cssText = style;
+        button.setAttribute("aria-label", label);
+        button.setAttribute("title", label);
+        button.setAttribute("aria-pressed", "false");
+        if (selectionName) {
+          button.dataset.selection = selectionName;
+          button.dataset.values = JSON.stringify(values);
+        }
+        container.appendChild(button);
+      }
+    }
+  }
+
+  function refreshPivots() {
+    if (typeof client.pivotMatrix !== "function") return;
+    for (const element of doc.querySelectorAll('[data-kind="pivot"]')) {
+      const componentId = element.dataset.component;
+      if (!componentId) continue;
+      let matrix;
+      try {
+        matrix = client.pivotMatrix(componentId);
+      } catch (error) {
+        console.error("pivot query failed", error);
+        continue;
+      }
+      if (matrix) renderPivotElement(element, matrix, selections);
+    }
   }
 
   function rerender() {
@@ -528,6 +1142,10 @@ export function bindDashboardDom(client, doc = document, options = {}) {
         );
       }
     }
+    refreshGauges();
+    refreshFunnels();
+    refreshImageAreas();
+    refreshPivots();
     renderChrome();
   }
 
@@ -594,6 +1212,21 @@ export function bindDashboardDom(client, doc = document, options = {}) {
     }
   }
 
+  function activateSelectionElement(element) {
+    const name = element.dataset.selection;
+    if (!name || typeof client.setSelection !== "function") return;
+    const values = parseJsonAttr(element, "values", {});
+    const def = selections[name];
+    const dims =
+      def && Array.isArray(def.dimensions) && def.dimensions.length
+        ? def.dimensions
+        : Object.keys(values);
+    const rows = tuplesFromValues(values, dims);
+    if (!rows) return;
+    client.setSelection(name, dims, rows);
+    rerender();
+  }
+
   function onClick(event) {
     const target = event.target;
     if (!target || !target.closest) return;
@@ -612,6 +1245,17 @@ export function bindDashboardDom(client, doc = document, options = {}) {
         client.clearSelections();
       }
       rerender();
+      return;
+    }
+    const selectionElement = target.closest("[data-selection][data-values]");
+    if (selectionElement) {
+      activateSelectionElement(selectionElement);
+      return;
+    }
+    const actionElement = target.closest("[data-action]");
+    if (actionElement) {
+      const action = parseJsonAttr(actionElement, "action", null);
+      if (action) void dispatchAction(action);
       return;
     }
     const mark = target.closest("[data-dash-mark]");

@@ -5,13 +5,13 @@
   "files": [
     {
       "path": "dash_wasm.wasm",
-      "bytes": 668421,
-      "sha256": "26deaebec957ffbca397944844627262b21a8175d6e7315a43de7492d7a0c160"
+      "bytes": 883742,
+      "sha256": "cdac035b5e706dd5f9fd9ed5cfbe5b5ec7af0317e7dbf04d8a687bf0ccb3f794"
     },
     {
       "path": "dash-client.mjs",
-      "bytes": 31035,
-      "sha256": "3a2492cbb901e5c6763528a567c39558fc39d0aed4e3bd8f124df2239a13d49e"
+      "bytes": 56004,
+      "sha256": "d1ad67cc08913810f6a3a1dbea6a0b93cd47363da616a0c0e27bd32431527147"
     },
     {
       "path": "ggsql-wasm/fonts/OFL-Roboto.txt",
