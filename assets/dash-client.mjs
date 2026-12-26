@@ -29,7 +29,7 @@ function toCsv(columns, rows) {
 // ggsql-wasm caps execute_sql at 100 rows per call. Page through larger
 // results so plot marks (one per row) and click/highlight lookups see every
 // row.
-function queryAllRows(ctx, sql, pageSize = 100) {
+function queryAllRows(ctx, sql, pageSize = 100, maxRows = null) {
   const baseSql = String(sql).replace(/;\s*$/, "");
   const first = JSON.parse(ctx.execute_sql(baseSql));
   let rows = first.rows || [];
@@ -37,6 +37,11 @@ function queryAllRows(ctx, sql, pageSize = 100) {
   const total = Number.isFinite(Number(first.total_rows))
     ? Number(first.total_rows)
     : rows.length;
+  if (maxRows !== null && total > maxRows) {
+    throw new Error(
+      `Data export exceeds the ${maxRows} row limit; narrow filters or raise export.max_rows`,
+    );
+  }
   let pages = 0;
   while (rows.length < total && pages < 10000) {
     const pageSql = `SELECT * FROM (${baseSql}) AS "_dash_page" LIMIT ${pageSize} OFFSET ${rows.length}`;
@@ -263,9 +268,317 @@ export class ClientDashboard {
     return { plan, cell, rowTotals, colTotals, grandTotal, subtotals };
   }
 
+  encodeTable(format, table) {
+    const response = this.call({ op: "encode_table", format, table });
+    return base64ToBytes(response.bytes_base64);
+  }
+
+  exportMaxRows() {
+    const setting = this.dashboard && this.dashboard.export;
+    if (setting && typeof setting === "object" && setting.max_rows !== undefined) {
+      const value = Number(setting.max_rows);
+      if (Number.isInteger(value) && value > 0) return value;
+    }
+    return 100000;
+  }
+
   renderMetric(metricName, format = undefined) {
     return formatMetric(this.renderMetricRaw(metricName), format);
   }
+}
+
+function base64ToBytes(text) {
+  const binary = atob(text || "");
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function downloadBlob(filename, payload, contentType) {
+  const blob = payload instanceof Blob ? payload : new Blob([payload], { type: contentType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function normalizeExportCell(raw) {
+  if (raw === null || raw === undefined) return null;
+  const text = String(raw);
+  if (text === "null" || text === "NULL") return null;
+  return text;
+}
+
+function numericCell(text) {
+  const trimmed = String(text).trim();
+  if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)) return null;
+  const number = Number(trimmed);
+  if (!Number.isFinite(number)) return null;
+  if (Number.isInteger(number) && !Number.isSafeInteger(number)) return null;
+  return number;
+}
+
+function typedMetricValue(raw) {
+  if (raw === null || raw === undefined) return null;
+  const text = String(raw);
+  if (text === "" || text === "null" || text === "NULL") return null;
+  if (text === "true") return true;
+  if (text === "false") return false;
+  const number = numericCell(text);
+  return number === null ? text : number;
+}
+
+function tableFromQueryResult(result) {
+  const columns = result.columns || [];
+  const rawRows = result.rows || [];
+  const normalized = rawRows.map((row) =>
+    columns.map((_, index) => normalizeExportCell(row[index])),
+  );
+  const kinds = columns.map((_, index) => {
+    let kind = null;
+    for (const row of normalized) {
+      const value = row[index];
+      if (value === null) continue;
+      if (value === "true" || value === "false") {
+        if (kind && kind !== "bool") return "text";
+        kind = "bool";
+      } else if (numericCell(value) !== null) {
+        if (kind && kind !== "number") return "text";
+        kind = "number";
+      } else {
+        return "text";
+      }
+    }
+    return kind || "text";
+  });
+  const rows = normalized.map((row) =>
+    row.map((value, index) => {
+      if (value === null) return null;
+      if (kinds[index] === "bool") return value === "true";
+      if (kinds[index] === "number") return numericCell(value);
+      return value;
+    }),
+  );
+  return { columns, rows };
+}
+
+function pivotValueName(def) {
+  if (def.label && String(def.label).trim() !== "") return String(def.label);
+  if (def.column && String(def.column).trim() !== "") return String(def.column);
+  return def.agg || "value";
+}
+
+function pivotExportTable(plan, model) {
+  const rowDims = plan.rows || [];
+  const valueDefs = plan.values || [];
+  const valueCount = Math.max(1, valueDefs.length);
+  const showRows = plan.totals === "rows" || plan.totals === "both";
+  const showCols = plan.totals === "columns" || plan.totals === "both";
+  const showGrand = plan.totals === "both";
+  const emptyValues = Array(valueCount).fill(null);
+  const colLabel = (key) => (key === "" ? "—" : key);
+  const headers = rowDims.slice();
+  for (const colKey of model.colKeys) {
+    if (valueDefs.length <= 1) headers.push(colLabel(colKey));
+    else for (const def of valueDefs) headers.push(`${colLabel(colKey)} · ${pivotValueName(def)}`);
+  }
+  if (showRows) {
+    if (valueDefs.length <= 1) headers.push("Total");
+    else for (const def of valueDefs) headers.push(`Total · ${pivotValueName(def)}`);
+  }
+  const expand = (values) => {
+    const list = values || emptyValues;
+    if (valueDefs.length <= 1) return [list[0] ?? null];
+    return Array.from({ length: valueDefs.length }, (_, index) => list[index] ?? null);
+  };
+  const rows = [];
+  model.rowKeys.forEach((rk, rowIndex) => {
+    const keyText = JSON.stringify(rk);
+    const rowValues = model.rowJson.get(keyText) || [];
+    const row = rowDims.map((_, index) =>
+      index < rowValues.length && rowValues[index] !== undefined ? rowValues[index] : rk[index],
+    );
+    for (const colKey of model.colKeys) {
+      const cellKey = JSON.stringify([rk, colKey]);
+      const entries = model.cells.get(cellKey) || null;
+      if (entries) row.push(...expand(entries));
+      else row.push(...expand(null));
+    }
+    if (showRows) row.push(...expand(model.rowTotals.get(keyText)));
+    rows.push(row);
+    if (plan.subtotals && rowDims.length >= 2) {
+      const next = model.rowKeys[rowIndex + 1] || null;
+      for (let k = rowDims.length - 1; k >= 1; k -= 1) {
+        const boundary = !next || rk.slice(0, k).some((part, index) => part !== next[index]);
+        if (!boundary) continue;
+        const prefixKey = rk.slice(0, k);
+        const table = model.subtotals.get(k);
+        const subtotal = (table && table.get(JSON.stringify(prefixKey))) || emptyValues;
+        const label = `${prefixKey.map((part) => (part === "" ? "—" : part)).join(" / ")} subtotal`;
+        const subRow = [label];
+        for (let index = 1; index < rowDims.length; index += 1) subRow.push(null);
+        for (let index = 0; index < model.colKeys.length; index += 1) subRow.push(...expand(subtotal));
+        if (showRows) subRow.push(...expand(subtotal));
+        rows.push(subRow);
+      }
+    }
+  });
+  if (showCols) {
+    const row = ["Total"];
+    for (let index = 1; index < rowDims.length; index += 1) row.push(null);
+    for (const colKey of model.colKeys) row.push(...expand(model.colTotals.get(colKey)));
+    if (showGrand) row.push(...expand(model.grandTotal.length ? model.grandTotal : emptyValues));
+    else if (showRows) for (let index = 0; index < valueCount; index += 1) row.push(null);
+    rows.push(row);
+  }
+  return { columns: headers, rows };
+}
+
+function rasterizeSvgStringToPng(svg, width, height) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
+    const image = new Image();
+    image.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(width * 2));
+      canvas.height = Math.max(1, Math.round(height * 2));
+      const context = canvas.getContext("2d");
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("Could not encode PNG"));
+      }, "image/png");
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not rasterise plot SVG"));
+    };
+    image.src = url;
+  });
+}
+
+/** Install the offline/hybrid export hook used by the shared export menu. */
+export function installDashboardExport(client, doc = document, options = {}) {
+  const win = doc.defaultView || window;
+  const serverMode = Boolean(options.serverMode);
+  function hidePdf() {
+    if (serverMode) return;
+    for (const item of doc.querySelectorAll('[data-dash-export-format="pdf"]')) {
+      const group = item.closest(".dash-export-group");
+      item.remove();
+      if (group && !group.querySelector(".dash-export-item")) group.remove();
+    }
+  }
+  function findPlot(root, component) {
+    let current = root && root.parentElement;
+    while (current) {
+      const matches = Array.from(current.querySelectorAll('[data-kind="plot"]')).filter(
+        (node) => node.getAttribute("data-component") === component,
+      );
+      if (matches.length === 1) return matches[0];
+      current = current.parentElement;
+    }
+    return null;
+  }
+  function findFunnel(root, component) {
+    let current = root && root.parentElement;
+    while (current) {
+      const matches = Array.from(current.querySelectorAll('[data-kind="funnel"]')).filter(
+        (node) => node.getAttribute("data-component") === component,
+      );
+      if (matches.length === 1) return matches[0];
+      current = current.parentElement;
+    }
+    return null;
+  }
+  hidePdf();
+  win.dashExportRequest = async function (component, format, context) {
+    const root = context && context.root;
+    const basename = (root && root.getAttribute("data-dash-export-basename")) || "dashboard-component";
+    const kind = (root && root.getAttribute("data-dash-export-kind")) || "plot";
+    if (serverMode && format !== "png") {
+      const response = await fetch(
+        "/api/export?component=" + encodeURIComponent(component) + "&format=" + encodeURIComponent(format),
+        { credentials: "same-origin", cache: "no-store" },
+      );
+      if (!response.ok) throw new Error((await response.text()) || `Export failed (${response.status})`);
+      const blob = await response.blob();
+      let filename = `${basename}.${format}`;
+      const match = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "");
+      if (match) filename = match[1];
+      downloadBlob(filename, blob, blob.type);
+      return;
+    }
+    if (format === "pdf") throw new Error("PDF export is not available offline");
+    if (format === "svg" || format === "png") {
+      const container = findPlot(root, component);
+      if (!container) throw new Error("Plot is not available for export");
+      const width = Number(container.getAttribute("data-width") || 900);
+      const height = Number(container.getAttribute("data-height") || 420);
+      const svg = client.renderPlot(component, width, height);
+      if (format === "svg") {
+        downloadBlob(`${basename}.svg`, svg, "image/svg+xml;charset=utf-8");
+        return;
+      }
+      const blob = await rasterizeSvgStringToPng(svg, width, height);
+      downloadBlob(`${basename}.png`, blob);
+      return;
+    }
+    if (format !== "csv" && format !== "xlsx") throw new Error("Unsupported export format");
+    const limit = Number(client.exportMaxRows());
+    let table;
+    if (kind === "plot" || kind === "table") {
+      const query = client.componentQuery(component);
+      if (!query.data_sql) throw new Error("No data query for this component");
+      const result = queryAllRows(client.ctx, query.data_sql, 100, limit);
+      table = tableFromQueryResult(result);
+    } else if (kind === "kpi" || kind === "gauge") {
+      const metric = (root && root.getAttribute("data-dash-export-metric")) || "";
+      if (!metric) throw new Error("Metric name is missing");
+      table = {
+        columns: ["metric", "value"],
+        rows: [[metric, typedMetricValue(client.renderMetricRaw(metric))]],
+      };
+    } else if (kind === "funnel") {
+      const funnel = findFunnel(root, component);
+      const stages = funnel
+        ? Array.from(funnel.querySelectorAll('[data-kind="funnel-stage"]'))
+        : [];
+      table = {
+        columns: ["stage", "metric", "value"],
+        rows: stages.map((stage) => {
+          const metric = stage.getAttribute("data-metric") || "";
+          const labelNode = stage.querySelector(".dash-funnel-label");
+          const label = labelNode ? labelNode.textContent.trim() : metric;
+          return [label, metric, typedMetricValue(client.renderMetricRaw(metric))];
+        }),
+      };
+    } else if (kind === "pivot") {
+      const matrix = client.pivotMatrix(component);
+      const model = buildPivotModel(matrix.plan, matrix);
+      table = pivotExportTable(matrix.plan, model);
+    } else {
+      throw new Error("Data export is not available for this component");
+    }
+    if ((table.rows || []).length > limit) {
+      throw new Error(
+        `Data export exceeds the ${limit} row limit; narrow filters or raise export.max_rows`,
+      );
+    }
+    const bytes = client.encodeTable(format, table);
+    const type =
+      format === "csv" ? "text/csv;charset=utf-8" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    downloadBlob(`${basename}.${format}`, bytes, type);
+  };
+  return { hidePdf };
 }
 
 function readJsonScript(doc, id, fallback = {}) {
